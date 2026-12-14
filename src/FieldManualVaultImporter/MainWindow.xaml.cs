@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -50,7 +51,7 @@ public partial class MainWindow : Window
         UpdateCollectionsSummary();
         foreach (var (key, label) in Formats.All)
         {
-            var box = new CheckBox { Content = label, IsChecked = true, Margin = new Thickness(0, 2, 0, 4) };
+            var box = new CheckBox { Content = label, IsChecked = key != "MD", Margin = new Thickness(0, 2, 0, 4) };
             box.Checked += (_, _) => UpdateFormatsHint();
             box.Unchecked += (_, _) => UpdateFormatsHint();
             _formats[key] = box;
@@ -58,14 +59,16 @@ public partial class MainWindow : Window
         }
         UpdateFormatsHint();
 
-        Destination.Text = LoadSettings()?.Destination ?? "";
+        var settings = LoadSettings();
+        Destination.Text = settings?.Destination ?? "";
+        if (settings?.Layout == FolderLayouts.Category) LayoutCategory.IsChecked = true;
         DestinationChanged();
         Loaded += async (_, _) => await RefreshCountsAsync();
     }
 
     // ------------------------------------------------------------------ settings
 
-    private sealed record Settings(string? Destination);
+    private sealed record Settings(string? Destination, string? Layout = null);
 
     private static Settings? LoadSettings()
     {
@@ -78,7 +81,7 @@ public partial class MainWindow : Window
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(SettingsPath)!);
-            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(new Settings(Destination.Text.Trim())));
+            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(new Settings(Destination.Text.Trim(), ChosenLayout)));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
@@ -86,6 +89,16 @@ public partial class MainWindow : Window
     // ------------------------------------------------------------------ choices
 
     private string Root => Destination.Text.Trim();
+
+    private string ChosenLayout => LayoutCategory.IsChecked == true ? FolderLayouts.Category : FolderLayouts.Branch;
+
+    /// <summary>&lt;Branch&gt;\&lt;Type&gt; or &lt;Category&gt;\&lt;Topic&gt;, as the destination hint shows it.</summary>
+    private static string LayoutPattern(string layout) => layout == FolderLayouts.Category ? "<Category>\\<Topic>" : "<Branch>\\<Type>";
+
+    private void Layout_Checked(object sender, RoutedEventArgs e)
+    {
+        if (IsLoaded && _unfinished == null && _finished == null) DestinationChanged();
+    }
 
     private bool HasDestination => Destination.Text.Trim() is { Length: > 0 } d && Path.IsPathFullyQualified(d);
 
@@ -104,8 +117,10 @@ public partial class MainWindow : Window
     {
         if (!HasDestination)
         {
-            DestinationHint.Text = "Choose a folder: the files go to <folder>\\<Branch>\\<Type>\\";
+            DestinationHint.Text = $"Choose a folder: the files go to <folder>\\{LayoutPattern(ChosenLayout)}\\";
             Banner.Visibility = Visibility.Collapsed;
+            _unfinished = _finished = null;
+            LayoutChoice.IsEnabled = true;
             return;
         }
         var free = "";
@@ -115,8 +130,8 @@ public partial class MainWindow : Window
             if (drive.IsReady) free = $" · {VaultRunner.Size(drive.AvailableFreeSpace)} free";
         }
         catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException) { }
-        DestinationHint.Text = $"Files go to {Path.Combine(Root, "<Branch>", "<Type>")}\\{free}";
         CheckUnfinished();
+        DestinationHint.Text = $"Files go to {Path.Combine(Root, LayoutPattern(ChosenLayout))}\\{free}";
     }
 
     private void CheckUnfinished()
@@ -124,11 +139,15 @@ public partial class MainWindow : Window
         var s = _run == null && HasDestination ? RunState.Load(Root) : null;
         _unfinished = s is { Phase: not RunPhase.Done } ? s : null;
         _finished = s is { Phase: RunPhase.Done } ? s : null;
+        // A folder keeps the layout it was started with: its files are already arranged that way.
+        LayoutChoice.IsEnabled = s == null;
+        LayoutChoice.ToolTip = s == null ? null : "This folder's files are already arranged this way";
         if (s == null)
         {
             Banner.Visibility = Visibility.Collapsed;
             return;
         }
+        (s.Layout == FolderLayouts.Category ? LayoutCategory : LayoutBranch).IsChecked = true;
         var files = s.ChosenFiles.ToList();
         var done = files.Count(f => File.Exists(Path.Combine(s.Root, f.RelativePath)));
         var choices = string.Join(", ", s.Collections.Select(Collections.Short)) + " · " + string.Join(" and ", s.Formats);
@@ -184,12 +203,14 @@ public partial class MainWindow : Window
     private void UpdateFormatsHint()
     {
         var chosen = _formats.Where(f => f.Value.IsChecked == true).Select(f => f.Key).ToList();
-        FormatsHint.Text = chosen.Count switch
+        var names = chosen.Select(f => f == "MD" ? "Markdown" : f).ToList();
+        FormatsHint.Text = names.Count switch
         {
             0 => "Choose at least one file type",
-            1 => $"Only the {chosen[0]} of each publication is downloaded",
-            _ => "Both files of each publication are downloaded",
-        };
+            1 => $"Only the {names[0]} of each publication is downloaded",
+            _ when names.Count == Formats.All.Length => "Every file type of each publication is downloaded",
+            _ => $"The {string.Join(" and ", names)} of each publication are downloaded",
+        } + (chosen.Contains("MD") ? " · Markdown files come out of the Vault's Markdown archive, a few KB each" : "");
     }
 
     private void CollectionsPopup_Closed(object? sender, EventArgs e) => CollectionsToggle.IsChecked = false;
@@ -256,7 +277,7 @@ public partial class MainWindow : Window
         try { Directory.CreateDirectory(Root); }
         catch (Exception x) when (x is IOException or UnauthorizedAccessException) { return Warn($"Can't create {Root}: {x.Message}"); }
         SaveSettings();
-        return new RunState { Root = Root, Collections = collections, Formats = formats };
+        return new RunState { Root = Root, Collections = collections, Formats = formats, Layout = ChosenLayout };
     }
 
     /// <summary>The chosen collections and file types, or null (with a message) when either is empty.</summary>
@@ -445,6 +466,23 @@ public partial class MainWindow : Window
     private void Close_Click(object sender, RoutedEventArgs e) => Close();
 
     private void Help_Click(object sender, RoutedEventArgs e) => InfoWindow.ShowHelp(this);
+
+    /// <summary>
+    /// The Vault offers all of itself as a torrent. That's for a torrent client, not this program: the Download All page
+    /// opens in the user's browser, where its magnet link hands the torrent to their client.
+    /// </summary>
+    private void Torrent_Click(object sender, RoutedEventArgs e)
+    {
+        const string page = VaultSite.Base + "/field-manual-vault/download";
+        var answer = MessageBox.Show(this,
+            "The Vault offers every publication in every format (about 108 GB) as one torrent, updated each month. "
+            + "A torrent client such as qBittorrent downloads it; this program isn't needed for that, and doesn't arrange those files.\n\n"
+            + "Open the Vault's Download All page in your browser? Its magnet link opens your torrent client.",
+            "The whole Vault by torrent", MessageBoxButton.OKCancel, MessageBoxImage.Information);
+        if (answer != MessageBoxResult.OK) return;
+        try { Process.Start(new ProcessStartInfo(page) { UseShellExecute = true }); }
+        catch (Exception x) when (x is System.ComponentModel.Win32Exception or InvalidOperationException) { Warn($"Couldn't open {page}: {x.Message}"); }
+    }
 
     private void About_Click(object sender, RoutedEventArgs e) => InfoWindow.ShowAbout(this);
 

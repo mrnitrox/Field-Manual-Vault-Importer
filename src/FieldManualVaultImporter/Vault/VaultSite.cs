@@ -30,14 +30,18 @@ public sealed class NotAPublicationException : Exception
 /// The Vault's index: its release (2026-11) and address, how many publications it lists, the collection of each page it
 /// matched, and each publication's collection and file checksums by its id.
 /// </summary>
-public sealed record VaultIndex(string Release, string Url, int Rows, Dictionary<string, string> CollectionBySlug, Dictionary<string, IndexEntry> ById);
-
-/// <summary>One publication in the index: its collection and the SHA-256 (lower-case hex) of each file, by format (PDF, EPUB, MD).</summary>
-public sealed record IndexEntry(string Collection, Dictionary<string, string> Sha256);
+/// <param name="MarkdownUrl">The Markdown archive of the same release, when the Download All page was read and links to one.</param>
+public sealed record VaultIndex(string Release, string Url, int Rows, Dictionary<string, string> CollectionBySlug, Dictionary<string, IndexEntry> ById,
+                                string? MarkdownUrl = null);
 
 /// <summary>
-/// Reads the T.REX ARMS Field Manual Vault the way a visitor does: the collection listings (?coll=…&amp;page=N) and each
-/// publication's page, whose HTML carries its details for hydration. robots.txt allows these pages and disallows the
+/// One publication in the index: its collection, category and topic (family, group), the path of its Markdown file
+/// in the Markdown archive, and the SHA-256 (lower-case hex) of each file, by format (PDF, EPUB, MD).
+/// </summary>
+public sealed record IndexEntry(string Collection, Dictionary<string, string> Sha256, string Family = "", string Group = "", string? MarkdownPath = null);
+
+/// <summary>
+/// Reads the T.REX ARMS Field Manual Vault the way a visitor does: each publication's page, whose HTML carries its details for hydration. robots.txt allows these pages and disallows the
 /// site's data endpoints (/api, __data.json), which aren't used. One page request at a time, at least a second apart.
 /// The publications come from the Vault's sitemap, and their collections from the index.csv the Download All page
 /// links to: robots.txt disallows the searches and filters (/field-manual-vault?…), which aren't used either.
@@ -166,7 +170,8 @@ public sealed partial class VaultSite : IDisposable
     {
         var page = await PageAsync("/field-manual-vault/download", ct);
         if (IndexLink().Match(page) is not { Success: true } link) return null;
-        return await LoadIndexAsync(WebUtility.HtmlDecode(link.Groups[1].Value), slugs, ct);
+        var index = await LoadIndexAsync(WebUtility.HtmlDecode(link.Groups[1].Value), slugs, ct);
+        return MarkdownLink().Match(page) is { Success: true } md ? index with { MarkdownUrl = WebUtility.HtmlDecode(md.Groups[1].Value) } : index;
     }
 
     /// <summary>
@@ -183,6 +188,9 @@ public sealed partial class VaultSite : IDisposable
             || !header.TryGetValue("edition_date", out var date) || !header.TryGetValue("collection", out var collection))
             throw new FormatException("The index has unexpected columns.");
         // sha256_pdf, sha256_epub, sha256_md: the checksum of each format's file.
+        int? Column(string name) => header.TryGetValue(name, out var i) ? i : null;
+        var (familyColumn, groupColumn, markdownColumn) = (Column("family"), Column("group"), Column("md_path"));
+        string Field(string[] row, int? column) => column is { } c ? WebUtility.HtmlDecode(row[c]).Trim() : "";
         var hashColumns = header.Where(h => h.Key.StartsWith("sha256_", StringComparison.OrdinalIgnoreCase))
             .Select(h => (Format: h.Key["sha256_".Length..].ToUpperInvariant(), Column: h.Value)).ToList();
 
@@ -196,7 +204,9 @@ public sealed partial class VaultSite : IDisposable
             list.Add(row[collection].Trim());
             var hashes = hashColumns.Where(h => Sha256Hex().IsMatch(row[h.Column].Trim()))
                 .ToDictionary(h => h.Format, h => row[h.Column].Trim().ToLowerInvariant());
-            byId[row[id].Trim()] = new IndexEntry(row[collection].Trim(), hashes);
+            // md_path stays as written: the archive's file names carry the same entities (&lt;SANITIZED&gt; ….md).
+            var markdown = markdownColumn is { } mc && row[mc].Trim().Length > 0 ? row[mc].Trim() : null;
+            byId[row[id].Trim()] = new IndexEntry(row[collection].Trim(), hashes, Field(row, familyColumn), Field(row, groupColumn), markdown);
         }
         var bySlug = slugs.Where(s => byKey.TryGetValue(s, out var c) && c.Count == 1).ToDictionary(s => s, s => byKey[s][0]);
         var release = new Uri(url).Segments is { Length: >= 2 } seg ? seg[^2].TrimEnd('/') : "";
@@ -205,6 +215,36 @@ public sealed partial class VaultSite : IDisposable
 
     /// <summary>Lower case, every run of other characters as one hyphen: how the Vault turns names into slugs.</summary>
     public static string SlugKey(string s) => NotSlug().Replace(s.ToLowerInvariant(), "-").Trim('-');
+
+    /// <summary>
+    /// Bytes <paramref name="from"/>..<paramref name="to"/> (inclusive) of a file on the file server, and the file's size:
+    /// through the built-in browser once that host has challenged. A server that ignores the range is an error (the
+    /// whole archive would come).
+    /// </summary>
+    public async Task<(byte[] Data, long Total)> RangeAsync(string url, long from, long to, CancellationToken ct)
+    {
+        if (FilesThroughBrowser && Browser != null)
+        {
+            var r = await Browser.GetAsync(url, from, to, binary: true, ct);
+            if (r.Mitigated || (r.ContentType?.StartsWith("text/html", StringComparison.OrdinalIgnoreCase) ?? false)) throw new VaultBlockedException(url);
+            if (r.Status != 206 || r.Data == null)
+                throw new HttpRequestException($"Range request answered with {r.Status}.", null, (HttpStatusCode)r.Status);
+            return (r.Data, TotalOf(r.ContentRange));
+        }
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Range = new RangeHeaderValue(from, to);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMinutes(2));
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        ThrowIfChallenge(response, url);
+        if (response.StatusCode != HttpStatusCode.PartialContent)
+            throw new HttpRequestException($"Range request answered with {(int)response.StatusCode}.", null, response.StatusCode);
+        return (await response.Content.ReadAsByteArrayAsync(timeout.Token), response.Content.Headers.ContentRange?.Length ?? 0);
+    }
+
+    /// <summary>"bytes 0-0/786808339" → 786808339.</summary>
+    private static long TotalOf(string? contentRange) =>
+        contentRange is { } cr && cr.LastIndexOf('/') is var slash and > 0 && long.TryParse(cr[(slash + 1)..], out var total) ? total : 0;
 
     /// <summary>A text file from the file server: through the built-in browser once that host has challenged.</summary>
     private async Task<string> FileTextAsync(string url, CancellationToken ct)
@@ -280,6 +320,8 @@ public sealed partial class VaultSite : IDisposable
         m.Echelon = Str(pub, "echelon");
         m.Purpose = Str(pub, "purpose");
         m.Proponent = Str(pub, "proponent");
+        m.Family = Str(pub, "family") ?? m.Family;
+        m.Group = Str(pub, "group") ?? m.Group;
         m.Toc = Toc(pub.GetValueOrDefault("toc") as List<object?>);
         m.Title = TitleFrom(html, m.Designation) ?? Culture.TextInfo.ToTitleCase((Str(pub, "title") ?? m.Slug).ToLowerInvariant());
 
@@ -298,7 +340,7 @@ public sealed partial class VaultSite : IDisposable
             {
                 Format = format,
                 Url = url,
-                RelativePath = Path.Combine(SafeName(m.BranchLabel), SafeName(m.PubType.Length > 0 ? m.PubType : "Other"), SafeName(name)),
+                RelativePath = Path.Combine(Folder(m, FolderLayouts.Branch), SafeName(name)),
                 Size = sizes.GetValueOrDefault(format),
             });
         }
@@ -343,6 +385,11 @@ public sealed partial class VaultSite : IDisposable
         return string.Join(Environment.NewLine, lines);
     }
 
+    /// <summary>The folder of a publication's files: &lt;Branch&gt;\&lt;Type&gt; (Army\FM), or &lt;Category&gt;\&lt;Topic&gt; by the Vault's catalog.</summary>
+    public static string Folder(VaultManual m, string layout) => layout == FolderLayouts.Category
+        ? Path.Combine(SafeName(m.Family.Length > 0 ? m.Family : "Other"), SafeName(m.Group.Length > 0 ? m.Group : "Other"))
+        : Path.Combine(SafeName(m.BranchLabel), SafeName(m.PubType.Length > 0 ? m.PubType : "Other"));
+
     public static string SafeName(string name)
     {
         var bad = Path.GetInvalidFileNameChars();
@@ -355,6 +402,9 @@ public sealed partial class VaultSite : IDisposable
 
     [GeneratedRegex("href=\"(https://files\\.trex-arms\\.com/[^\"]*/index\\.csv)\"")]
     private static partial Regex IndexLink();
+
+    [GeneratedRegex("href=\"(https://files\\.trex-arms\\.com/[^\"]*_MD_[^\"]*\\.zip)\"")]
+    private static partial Regex MarkdownLink();
 
     [GeneratedRegex("[^a-z0-9]+")]
     private static partial Regex NotSlug();

@@ -13,7 +13,8 @@ public sealed record RunStatus(
 public enum StopReason { Paused, Cancelled }
 
 /// <summary>
-/// One run: catalog (the sitemap and index, then each publication's page) → download (the chosen file types of each).
+/// One run: catalog (the sitemap and index, then each publication's page) → download (the chosen file types of each;
+/// Markdown files come out of the Vault's Markdown archive).
 /// Every step can be stopped at any point and picks up where it left off: the catalog is saved as it grows, and
 /// downloads go to .part files that continue with an HTTP range request. Each file is checked against the SHA-256 the
 /// Vault's index gives. Run again on a finished folder, it reads and downloads only what's new or changed.
@@ -34,6 +35,7 @@ public sealed class VaultRunner
     private long _bytesThisSession;
     private int _savedAfter;
     private VaultIndex? _index;
+    private RemoteZip? _markdown;
 
     /// <summary>Files downloaded by this run (new, continued or replaced).</summary>
     public int FilesDownloaded => _savedAfter;
@@ -95,8 +97,10 @@ public sealed class VaultRunner
             try
             {
                 await _site.ReadManualAsync(m, ct);
+                if (_index != null && _index.ById.TryGetValue(m.Id, out var entry)) Categorize(m, entry);
+                Place(m);
                 Unique(m);
-                ApplyIndex(m, collection: false);   // the page tells the collection; the index, the checksums
+                ApplyIndex(m, collection: false);   // the page tells the collection; the index, the checksums and the Markdown
             }
             catch (NotAPublicationException)
             {
@@ -112,7 +116,10 @@ public sealed class VaultRunner
         }
         _state.Save();
         var failed = _state.Manuals.Count(m => m.Error != null && !m.Detailed);
-        _log($"Catalog: {_state.Chosen.Count():N0} publications, {_state.ChosenFiles.Count():N0} files, {Size(_state.ChosenFiles.Sum(f => f.Size))}"
+        var unsized = _state.ChosenFiles.Any(f => f.Member != null && f.Size == 0);
+        var bytes = _state.ChosenFiles.Sum(f => f.Size);
+        var size = bytes == 0 && unsized ? "sized as they download" : Size(bytes) + (unsized ? " plus the Markdown (sized as it downloads)" : "");
+        _log($"Catalog: {_state.Chosen.Count():N0} publications, {_state.ChosenFiles.Count():N0} files, {size}"
              + (failed > 0 ? $" · {failed} couldn't be read (retried on the next resume)" : ""));
     }
 
@@ -169,6 +176,15 @@ public sealed class VaultRunner
     {
         if (_index == null || !_index.ById.TryGetValue(m.Id, out var entry)) return;
         if (collection && entry.Collection.Length > 0) m.Collection = entry.Collection;
+        Categorize(m, entry);
+        // Its Markdown file: in the archive of the index's release (a newer release's archive once the folder is checked again).
+        if (entry.MarkdownPath != null && _index.MarkdownUrl != null)
+        {
+            var md = m.Files.FirstOrDefault(f => f.Format == "MD");
+            if (md == null) m.Files.Add(md = new VaultFile { Format = "MD", RelativePath = MarkdownPath(m, entry.MarkdownPath) });
+            md.Url = _index.MarkdownUrl;
+            md.Member = entry.MarkdownPath;
+        }
         foreach (var f in m.Files)
         {
             if (!entry.Sha256.TryGetValue(f.Format, out var sha)) continue;
@@ -204,6 +220,29 @@ public sealed class VaultRunner
         await using var stream = new FileStream(part, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
         var hash = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(stream, ct));
         return hash.Equals(f.Sha256, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>The category and topic the index gives, for a publication whose page didn't.</summary>
+    private static void Categorize(VaultManual m, IndexEntry entry)
+    {
+        if (m.Family.Length == 0) m.Family = entry.Family;
+        if (m.Group.Length == 0) m.Group = entry.Group;
+    }
+
+    /// <summary>A newly read publication's files into the folder the layout gives (the page's are by branch and type).</summary>
+    private void Place(VaultManual m)
+    {
+        if (_state.Layout == FolderLayouts.Branch) return;
+        var folder = VaultSite.Folder(m, _state.Layout);
+        foreach (var f in m.Files) f.RelativePath = Path.Combine(folder, Path.GetFileName(f.RelativePath));
+    }
+
+    /// <summary>Beside its PDF or EPUB, with the same name; else by the name it has in the archive.</summary>
+    private string MarkdownPath(VaultManual m, string member)
+    {
+        if (m.Files.FirstOrDefault(f => f.Format != "MD") is { } sibling) return Path.ChangeExtension(sibling.RelativePath, ".md");
+        var name = WebUtility.HtmlDecode(member[(member.LastIndexOf('/') + 1)..]);
+        return Path.Combine(VaultSite.Folder(m, _state.Layout), VaultSite.SafeName(name));
     }
 
     /// <summary>Two publications whose files would get the same name: the later one gets its Vault id added.</summary>
@@ -253,7 +292,7 @@ public sealed class VaultRunner
             }
         }
         var missing = files.Where(f => f.Missing).ToList();
-        _log(missing.Count == 0 ? "All files downloaded" : $"Downloaded; {missing.Count} files aren't on the site (404)");
+        _log(missing.Count == 0 ? "All files downloaded" : $"Downloaded; {Count(missing.Count, "file")} {(missing.Count == 1 ? "isn't" : "aren't")} available on the site (see above)");
     }
 
     private async Task DownloadFileAsync(VaultFile f, CancellationToken ct)
@@ -286,6 +325,14 @@ public sealed class VaultRunner
             try
             {
                 var have = File.Exists(part) ? new FileInfo(part).Length : 0;
+                if (f.Member != null)
+                {
+                    if (!await MarkdownAsync(f, part, name, ct)) return;
+                    if (!await VerifiedAsync()) continue;
+                    File.Move(part, path, overwrite: true);
+                    Downloaded(f, new FileInfo(path).Length, name);
+                    return;
+                }
                 if (_site.FilesThroughBrowser && _site.Browser != null)
                 {
                     if (!await BrowserDownloadAsync(f, part, name, ct)) return;
@@ -363,6 +410,29 @@ public sealed class VaultRunner
         f.Outdated = false;
         if (++_savedAfter % SaveEvery == 0) TrySave();
         _log($"✓ {name}");
+    }
+
+    /// <summary>
+    /// A Markdown file out of the Vault's Markdown archive (see <see cref="RemoteZip"/>), written to the .part file whole.
+    /// False when the archive doesn't hold it or can't be read: it's skipped for this run, as a file the site lacks.
+    /// </summary>
+    private async Task<bool> MarkdownAsync(VaultFile f, string part, string name, CancellationToken ct)
+    {
+        _markdown ??= new RemoteZip(_site.RangeAsync);
+        byte[] bytes;
+        try { bytes = await _markdown.ReadAsync(f.Url, f.Member!, ct); }
+        catch (Exception e) when (e is FileNotFoundException or InvalidDataException
+                                  || e is HttpRequestException { StatusCode: not null and < HttpStatusCode.InternalServerError and not HttpStatusCode.TooManyRequests })
+        {
+            f.Missing = true;
+            _log(e is FileNotFoundException ? $"Not in the Vault's Markdown archive: {name}" : $"Couldn't read {name} from the Vault's Markdown archive ({e.Message})");
+            return false;
+        }
+        await File.WriteAllBytesAsync(part, bytes, ct);
+        _bytesDone += bytes.Length;
+        _bytesThisSession += bytes.Length;
+        ReportDownload(name, bytes.Length, bytes.Length);
+        return true;
     }
 
     /// <summary>

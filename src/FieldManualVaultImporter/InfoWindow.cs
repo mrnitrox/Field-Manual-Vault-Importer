@@ -84,8 +84,8 @@ public sealed class InfoWindow : Window
     {
         var w = new InfoWindow(owner, "About", "Field Manual Vault Importer", $"Version {Version}");
         w.Paragraph("Downloads the public-domain U.S. military publications of the T.REX ARMS Field Manual Vault "
-                    + "(trex-arms.com/field-manual-vault) to a folder of your choice, as PDF, EPUB or both, sorted by branch and "
-                    + "publication type.");
+                    + "(trex-arms.com/field-manual-vault) to a folder of your choice, as PDF, EPUB and Markdown, sorted by branch and "
+                    + "publication type or by the Vault's categories and topics.");
         w.Paragraph("It reads the site as a visitor does, one page at a time, and can pause and resume at any point, even after a "
                     + "crash or a power cut. If the site asks for a browser check, you complete it yourself; the program never does.");
         w.Paragraph("Not affiliated with T.REX ARMS. The publications are U.S. government works in the public domain.", muted: true);
@@ -95,9 +95,13 @@ public sealed class InfoWindow : Window
     public static void ShowHelp(Window owner)
     {
         var w = new InfoWindow(owner, "Help", "How to use it", null);
-        w.Step(1, "Destination.", "Browse… to a folder with enough free space. The files go to <folder>\\<Branch>\\<Type>\\.");
+        w.Step(1, "Destination.", "Browse… to a folder with enough free space.");
         w.Step(2, "Collections.", "Open the list and tick the collections you want: Current Doctrine, Recent Archive, Lessons Learned, Historic.");
-        w.Step(3, "File types.", "Tick PDF (the original document), EPUB (reflowing text for phones and e-readers) or both.");
+        w.Step(3, "File types and folders.", "Tick PDF (the original document), EPUB (reflowing text for phones and e-readers), Markdown "
+                                             + "(the text only, a few KB each, for search, notes and AI tools; it comes out of the Vault's "
+                                             + "Markdown archive) or any mix. Then choose the folders: <Branch>\\<Type> (Army\\FM) or the "
+                                             + "Vault's <Category>\\<Topic> (Training & Courses\\Small-Unit Tactics). A folder keeps the "
+                                             + "arrangement it was started with.");
         w.Step(4, "Start.", "First the catalog is read: the Vault's list of publications, then the page of each one you chose, about one "
                             + "every two seconds (roughly an hour for Current Doctrine, three and a half hours for all 6,500); the total "
                             + "size then appears. After that the files download one at a time.");
@@ -107,9 +111,11 @@ public sealed class InfoWindow : Window
                                     + "complete the check in the window that opens, and the run continues by itself.");
         w.Step(7, "New publications.", "The Vault grows every month. Choose a folder with a finished download and click \"Check for new "
                                        + "publications\" (or Start): only the new publications are read, and only new files or files the site "
-                                       + "has replaced are downloaded. Tick another collection or EPUB first to add them to the folder.");
+                                       + "has replaced are downloaded. Tick another collection or file type first to add it to the folder.");
         w.Paragraph("Every file is checked against the checksum in the Vault's index. Don't delete vault-download.json or the .part "
                     + "files in the destination folder: they are how a run resumes and how a folder is brought up to date.", muted: true);
+        w.Paragraph("For the whole Vault at once (about 108 GB, every format), \"The whole Vault by torrent…\" opens the Vault's Download "
+                    + "All page, whose torrent your own torrent client downloads.", muted: true);
         w.ShowDialog();
     }
 }

@@ -1,7 +1,7 @@
 <Window x:Class="FieldManualVaultImporter.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Field Manual Vault Importer" Width="760" Height="680" MinWidth="640" MinHeight="560"
+        Title="Field Manual Vault Importer" Width="760" Height="740" MinWidth="640" MinHeight="560"
         WindowStartupLocation="CenterScreen" Background="{StaticResource Bg}" FontSize="13"
         Icon="pack://application:,,,/FieldManualVaultImporter;component/Assets/app.png">
     <DockPanel Background="{StaticResource Bg}">
@@ -59,6 +59,7 @@
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
                 </Grid.RowDefinitions>
 
                 <TextBlock Text="Destination" Foreground="{StaticResource Fg.Muted}" VerticalAlignment="Center" />
@@ -90,12 +91,21 @@
                         </Border>
                     </Popup>
                 </Grid>
-                <TextBlock x:Name="CollectionsHint" Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" Style="{StaticResource Muted}" Margin="0,4,0,12"
-                           Text="The total size is known once the catalog is read (the first stage)" />
+                <DockPanel Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" Margin="0,4,0,12">
+                    <Button DockPanel.Dock="Right" Content="The whole Vault by torrent…" Style="{StaticResource Link}" FontSize="12" Click="Torrent_Click"
+                            ToolTip="All publications in every format, about 108 GB, with your own torrent client" />
+                    <TextBlock x:Name="CollectionsHint" Style="{StaticResource Muted}" Text="The total size is known once the catalog is read (the first stage)" />
+                </DockPanel>
 
                 <TextBlock Grid.Row="4" Text="File types" Foreground="{StaticResource Fg.Muted}" VerticalAlignment="Top" Margin="0,2,0,0" />
                 <StackPanel x:Name="FormatsList" Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="2" />
-                <TextBlock x:Name="FormatsHint" Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="2" Style="{StaticResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                <TextBlock x:Name="FormatsHint" Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="2" Style="{StaticResource Muted}" Margin="0,4,0,12" TextWrapping="Wrap" />
+
+                <TextBlock Grid.Row="6" Text="Folders" Foreground="{StaticResource Fg.Muted}" VerticalAlignment="Center" />
+                <StackPanel x:Name="LayoutChoice" Grid.Row="6" Grid.Column="1" Grid.ColumnSpan="2" Orientation="Horizontal">
+                    <RadioButton x:Name="LayoutBranch" Content="Branch › Type  (Army › FM)" IsChecked="True" Margin="0,0,24,0" Checked="Layout_Checked" />
+                    <RadioButton x:Name="LayoutCategory" Content="Category › Topic  (Training &amp; Courses › Small-Unit Tactics)" Checked="Layout_Checked" />
+                </StackPanel>
             </Grid>
 
             <Border Grid.Row="2" BorderBrush="{StaticResource Border}" BorderThickness="0,1,0,0" Margin="0,12,0,12" />

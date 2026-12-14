@@ -29,7 +29,17 @@ public static class Formats
     {
         ("PDF", "PDF · the original document, page for page"),
         ("EPUB", "EPUB · reflowing text for phones and e-readers"),
+        ("MD", "Markdown · the text only, for search, notes and AI tools"),
     };
+}
+
+/// <summary>How the files are arranged in the destination folder.</summary>
+public static class FolderLayouts
+{
+    /// <summary>&lt;Branch&gt;\&lt;Type&gt;: Army\FM, Marine Corps\MCWP…</summary>
+    public const string Branch = "Branch";
+    /// <summary>&lt;Category&gt;\&lt;Topic&gt; as the Vault's catalog groups them: Training &amp; Courses\Small-Unit Tactics…</summary>
+    public const string Category = "Category";
 }
 
 public enum RunPhase { Catalog, Download, Done }
@@ -46,8 +56,10 @@ public sealed class RunState
 
     /// <summary>2 since 1.2.0 (the catalog comes from the sitemap). A version 1 run resumes: its catalog is kept and completed.</summary>
     public int Version { get; set; } = 2;
-    /// <summary>The destination folder; files go to &lt;Root&gt;\&lt;Branch&gt;\&lt;Type&gt;\.</summary>
+    /// <summary>The destination folder; files go to &lt;Root&gt;\&lt;Branch&gt;\&lt;Type&gt;\ or &lt;Root&gt;\&lt;Category&gt;\&lt;Topic&gt;\.</summary>
     public string Root { get; set; } = "";
+    /// <summary>A <see cref="FolderLayouts"/> value, kept for the folder's whole life (runs before 1.4.0: Branch).</summary>
+    public string Layout { get; set; } = FolderLayouts.Branch;
     public List<string> Collections { get; set; } = new();
     /// <summary>The file types to download: PDF, EPUB or both.</summary>
     public List<string> Formats { get; set; } = new();
@@ -117,6 +129,9 @@ public sealed class VaultManual
     public string PubType { get; set; } = "";
     public string Branch { get; set; } = "";
     public string BranchLabel { get; set; } = "";
+    /// <summary>Its category and topic in the Vault's catalog (Training &amp; Courses, Small-Unit Tactics), when known.</summary>
+    public string Family { get; set; } = "";
+    public string Group { get; set; } = "";
     public List<string> Services { get; set; } = new();
     public string? EditionDate { get; set; }
     public string? ChangeLevel { get; set; }
@@ -136,8 +151,11 @@ public sealed class VaultManual
 
 public sealed class VaultFile
 {
-    public string Format { get; set; } = "";   // PDF, EPUB
+    public string Format { get; set; } = "";   // PDF, EPUB, MD
+    /// <summary>The file, or for Markdown the archive that holds it.</summary>
     public string Url { get; set; } = "";
+    /// <summary>Markdown: its path inside the archive at <see cref="Url"/>, as the index gives it.</summary>
+    public string? Member { get; set; }
     /// <summary>Relative to the root: &lt;Branch&gt;\&lt;Type&gt;\&lt;name&gt;.</summary>
     public string RelativePath { get; set; } = "";
     /// <summary>Size the site gives (0 when it gives none); the real size once downloaded.</summary>
