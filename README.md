@@ -15,8 +15,15 @@ A one-window Windows program that downloads the public-domain military publicati
    three and a half hours for all four collections), then downloads the files one at a time.
 3. Pause / Resume and Cancel at any time. After a crash or a power cut, choosing the same folder offers to resume:
    finished files are kept, a partial file continues from where it stopped.
+4. Later, to bring the folder up to date: choose it again and click **Check for new publications** (or Start). Only
+   the publications added since are read, and only new files, or files the site has replaced, are downloaded. Tick
+   another collection or EPUB first to add them to the folder.
 
 Progress is kept in `vault-download.json` in the destination folder, so it travels with the files.
+
+Every downloaded file is checked against the SHA-256 the Vault's `index.csv` gives for it. A file that doesn't match is
+downloaded once more; if it still doesn't match it's kept (the site may have replaced it after the index was made) and
+the log says so.
 
 ## Cloudflare checks
 

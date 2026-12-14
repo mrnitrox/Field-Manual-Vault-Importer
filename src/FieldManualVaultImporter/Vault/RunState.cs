@@ -56,6 +56,10 @@ public sealed class RunState
     public bool Listed { get; set; }
     /// <summary>The release of the index the collections came from (2026-11), or null when there was none.</summary>
     public string? IndexRelease { get; set; }
+    /// <summary>That index's address, to read its checksums again when a paused run resumes.</summary>
+    public string? IndexUrl { get; set; }
+    /// <summary>When the sitemap was last read: the run started, or the folder was last checked for new publications.</summary>
+    public DateTime? ListedAt { get; set; }
     public List<VaultManual> Manuals { get; set; } = new();
     public DateTime Started { get; set; } = DateTime.Now;
     public DateTime Saved { get; set; }
@@ -140,4 +144,8 @@ public sealed class VaultFile
     public long Size { get; set; }
     /// <summary>The site answered 404: not retried in this run.</summary>
     public bool Missing { get; set; }
+    /// <summary>Its SHA-256 (lower-case hex) per the Vault's index, or null when the index doesn't give one.</summary>
+    public string? Sha256 { get; set; }
+    /// <summary>The index now gives another checksum than when it was downloaded: the site replaced it, so it's downloaded again.</summary>
+    public bool Outdated { get; set; }
 }

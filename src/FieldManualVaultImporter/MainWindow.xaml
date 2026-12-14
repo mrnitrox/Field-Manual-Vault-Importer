@@ -34,13 +34,13 @@
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
 
-            <!-- unfinished run -->
-            <Border x:Name="Banner" Grid.Row="0" Background="{StaticResource Warning.Bg}" CornerRadius="6" Padding="12,8" Margin="0,0,0,12" Visibility="Collapsed">
+            <!-- unfinished run (Resume it / Start over), or a finished one (Check for new publications) -->
+            <Border x:Name="Banner" Grid.Row="0" Background="{StaticResource Warning.Bg}" BorderBrush="{StaticResource Border}" CornerRadius="6" Padding="12,8" Margin="0,0,0,12" Visibility="Collapsed">
                 <StackPanel>
                     <TextBlock x:Name="BannerText" Foreground="{StaticResource Warning.Fg}" TextWrapping="Wrap" />
                     <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
-                        <Button Content="Resume it" Style="{StaticResource Link}" Click="Resume_Click" Margin="0,0,16,0" />
-                        <Button Content="Start over" Style="{StaticResource Link}" Click="StartOver_Click" />
+                        <Button x:Name="BannerAction" Content="Resume it" Style="{StaticResource Link}" Click="Resume_Click" Margin="0,0,16,0" />
+                        <Button x:Name="BannerStartOver" Content="Start over" Style="{StaticResource Link}" Click="StartOver_Click" />
                     </StackPanel>
                 </StackPanel>
             </Border>

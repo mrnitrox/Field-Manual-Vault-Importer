@@ -26,8 +26,14 @@ public sealed class NotAPublicationException : Exception
     public NotAPublicationException() : base("Not a publication page.") { }
 }
 
-/// <summary>The Vault's index: its release (2026-11), how many publications it lists, and the collection of each page it matched.</summary>
-public sealed record VaultIndex(string Release, int Rows, Dictionary<string, string> CollectionBySlug);
+/// <summary>
+/// The Vault's index: its release (2026-11) and address, how many publications it lists, the collection of each page it
+/// matched, and each publication's collection and file checksums by its id.
+/// </summary>
+public sealed record VaultIndex(string Release, string Url, int Rows, Dictionary<string, string> CollectionBySlug, Dictionary<string, IndexEntry> ById);
+
+/// <summary>One publication in the index: its collection and the SHA-256 (lower-case hex) of each file, by format (PDF, EPUB, MD).</summary>
+public sealed record IndexEntry(string Collection, Dictionary<string, string> Sha256);
 
 /// <summary>
 /// Reads the T.REX ARMS Field Manual Vault the way a visitor does: the collection listings (?coll=…&amp;page=N) and each
@@ -160,24 +166,41 @@ public sealed partial class VaultSite : IDisposable
     {
         var page = await PageAsync("/field-manual-vault/download", ct);
         if (IndexLink().Match(page) is not { Success: true } link) return null;
-        var url = WebUtility.HtmlDecode(link.Groups[1].Value);
+        return await LoadIndexAsync(WebUtility.HtmlDecode(link.Groups[1].Value), slugs, ct);
+    }
+
+    /// <summary>
+    /// The index at <paramref name="url"/> (on the file server, which doesn't challenge the program: a paused run gets it
+    /// again without the Vault's pages). Besides the collections it gives the SHA-256 of each publication's files, by the
+    /// publication's id, which its page also carries.
+    /// </summary>
+    public async Task<VaultIndex> LoadIndexAsync(string url, IReadOnlyCollection<string> slugs, CancellationToken ct)
+    {
         var rows = Csv(await FileTextAsync(url, ct));
         if (rows.Count < 2) throw new FormatException("The index is empty.");
         var header = rows[0].Select((name, i) => (name, i)).ToDictionary(c => c.name.Trim(), c => c.i, StringComparer.OrdinalIgnoreCase);
-        if (!header.TryGetValue("designation", out var designation) || !header.TryGetValue("edition_date", out var date)
-            || !header.TryGetValue("collection", out var collection)) throw new FormatException("The index has unexpected columns.");
+        if (!header.TryGetValue("id", out var id) || !header.TryGetValue("designation", out var designation)
+            || !header.TryGetValue("edition_date", out var date) || !header.TryGetValue("collection", out var collection))
+            throw new FormatException("The index has unexpected columns.");
+        // sha256_pdf, sha256_epub, sha256_md: the checksum of each format's file.
+        var hashColumns = header.Where(h => h.Key.StartsWith("sha256_", StringComparison.OrdinalIgnoreCase))
+            .Select(h => (Format: h.Key["sha256_".Length..].ToUpperInvariant(), Column: h.Value)).ToList();
 
         var byKey = new Dictionary<string, List<string>>();
+        var byId = new Dictionary<string, IndexEntry>(StringComparer.Ordinal);
         foreach (var row in rows.Skip(1).Where(r => r.Length == rows[0].Length))
         {
             var d = row[date];
             var key = SlugKey(WebUtility.HtmlDecode(row[designation]) + " " + d[..Math.Min(7, d.Length)]);
             if (!byKey.TryGetValue(key, out var list)) byKey[key] = list = new();
             list.Add(row[collection].Trim());
+            var hashes = hashColumns.Where(h => Sha256Hex().IsMatch(row[h.Column].Trim()))
+                .ToDictionary(h => h.Format, h => row[h.Column].Trim().ToLowerInvariant());
+            byId[row[id].Trim()] = new IndexEntry(row[collection].Trim(), hashes);
         }
         var bySlug = slugs.Where(s => byKey.TryGetValue(s, out var c) && c.Count == 1).ToDictionary(s => s, s => byKey[s][0]);
         var release = new Uri(url).Segments is { Length: >= 2 } seg ? seg[^2].TrimEnd('/') : "";
-        return new VaultIndex(release, rows.Count - 1, bySlug);
+        return new VaultIndex(release, url, rows.Count - 1, bySlug, byId);
     }
 
     /// <summary>Lower case, every run of other characters as one hyphen: how the Vault turns names into slugs.</summary>
@@ -335,6 +358,9 @@ public sealed partial class VaultSite : IDisposable
 
     [GeneratedRegex("[^a-z0-9]+")]
     private static partial Regex NotSlug();
+
+    [GeneratedRegex("^[0-9a-fA-F]{64}$")]
+    private static partial Regex Sha256Hex();
 
     [GeneratedRegex("<a class=\"download[^\"]*\" href=\"([^\"]+)\"[^>]*?download=\"([^\"]*)\"")]
     private static partial Regex DownloadLink();

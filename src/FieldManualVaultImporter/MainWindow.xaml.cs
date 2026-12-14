@@ -23,6 +23,8 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, int> _counts = Collections.All.ToDictionary(c => c.Key, c => c.Count);
     private RunState? _state;
     private RunState? _unfinished;
+    /// <summary>The folder holds a finished run: Start checks it for new publications.</summary>
+    private RunState? _finished;
     private CancellationTokenSource? _cts;
     private StopReason _stopReason;
     private Task? _run;
@@ -119,20 +121,44 @@ public partial class MainWindow : Window
 
     private void CheckUnfinished()
     {
-        _unfinished = _run == null && HasDestination ? RunState.Load(Root) : null;
-        if (_unfinished is not { Phase: not RunPhase.Done } s)
+        var s = _run == null && HasDestination ? RunState.Load(Root) : null;
+        _unfinished = s is { Phase: not RunPhase.Done } ? s : null;
+        _finished = s is { Phase: RunPhase.Done } ? s : null;
+        if (s == null)
         {
-            _unfinished = null;
             Banner.Visibility = Visibility.Collapsed;
             return;
         }
         var files = s.ChosenFiles.ToList();
         var done = files.Count(f => File.Exists(Path.Combine(s.Root, f.RelativePath)));
-        var what = s.Phase == RunPhase.Catalog
-            ? $"the catalog was being read ({s.Manuals.Count(m => m.Detailed):N0} publications so far)"
-            : $"{done:N0} of {files.Count:N0} files downloaded";
-        BannerText.Text = $"An unfinished run was found in {s.Root} (started {s.Started:g}): {what} · "
-                          + string.Join(", ", s.Collections.Select(Collections.Short)) + " · " + string.Join(" and ", s.Formats) + ".";
+        var choices = string.Join(", ", s.Collections.Select(Collections.Short)) + " · " + string.Join(" and ", s.Formats);
+        if (_finished != null)
+        {
+            // Its choices come into the window: Start checks with them, or with what's changed (another collection, EPUB too).
+            foreach (var (key, box) in _collections) box.IsChecked = s.Collections.Contains(key);
+            foreach (var (key, box) in _formats) box.IsChecked = s.Formats.Contains(key);
+            var checkedOn = s.ListedAt ?? s.Started;
+            BannerText.Text = $"This folder holds a finished download: {done:N0} files · {choices} · last checked {checkedOn:d}"
+                              + (s.IndexRelease != null ? $" (Vault index {s.IndexRelease})" : "") + ". The Vault adds publications every month; "
+                              + "a check reads only what's new and downloads only new or replaced files, with the choices below.";
+            BannerAction.Content = "Check for new publications";
+            BannerStartOver.Visibility = Visibility.Collapsed;
+            Banner.Background = (System.Windows.Media.Brush)FindResource("Bg.Chrome");
+            Banner.BorderThickness = new Thickness(1);
+            BannerText.Foreground = (System.Windows.Media.Brush)FindResource("Fg");
+        }
+        else
+        {
+            var what = s.Phase == RunPhase.Catalog
+                ? $"the catalog was being read ({s.Manuals.Count(m => m.Detailed):N0} publications so far)"
+                : $"{done:N0} of {files.Count:N0} files downloaded";
+            BannerText.Text = $"An unfinished run was found in {s.Root} (started {s.Started:g}): {what} · {choices}.";
+            BannerAction.Content = "Resume it";
+            BannerStartOver.Visibility = Visibility.Visible;
+            Banner.Background = (System.Windows.Media.Brush)FindResource("Warning.Bg");
+            Banner.BorderThickness = new Thickness(0);
+            BannerText.Foreground = (System.Windows.Media.Brush)FindResource("Warning.Fg");
+        }
         Banner.Visibility = Visibility.Visible;
     }
 
@@ -186,6 +212,11 @@ public partial class MainWindow : Window
 
     private void Start_Click(object sender, RoutedEventArgs e)
     {
+        if (_finished != null)
+        {
+            CheckForNew();
+            return;
+        }
         if (_unfinished != null)
         {
             var answer = MessageBox.Show(this, "An unfinished run was found in this folder.\n\nYes: resume it.\nNo: start over with the choices above (files already downloaded are kept and not downloaded again).",
@@ -204,6 +235,11 @@ public partial class MainWindow : Window
 
     private void Resume_Click(object sender, RoutedEventArgs e)
     {
+        if (_finished != null)
+        {
+            CheckForNew();
+            return;
+        }
         if (_unfinished is not { } state) return;
         // The choices of that run come back into the window.
         foreach (var (key, box) in _collections) box.IsChecked = state.Collections.Contains(key);
@@ -215,14 +251,45 @@ public partial class MainWindow : Window
     private RunState? NewState()
     {
         if (!HasDestination) return Warn("Choose the destination folder.");
-        var collections = Collections.All.Where(c => _collections[c.Key].IsChecked == true).Select(c => c.Key).ToList();
-        if (collections.Count == 0) return Warn("Choose at least one collection.");
-        var formats = Formats.All.Where(f => _formats[f.Key].IsChecked == true).Select(f => f.Key).ToList();
-        if (formats.Count == 0) return Warn("Choose at least one file type.");
+        if (ChosenOptions() is not { } choices) return null;
+        var (collections, formats) = choices;
         try { Directory.CreateDirectory(Root); }
         catch (Exception x) when (x is IOException or UnauthorizedAccessException) { return Warn($"Can't create {Root}: {x.Message}"); }
         SaveSettings();
         return new RunState { Root = Root, Collections = collections, Formats = formats };
+    }
+
+    /// <summary>The chosen collections and file types, or null (with a message) when either is empty.</summary>
+    private (List<string> Collections, List<string> Formats)? ChosenOptions()
+    {
+        var collections = Collections.All.Where(c => _collections[c.Key].IsChecked == true).Select(c => c.Key).ToList();
+        if (collections.Count == 0)
+        {
+            Warn("Choose at least one collection.");
+            return null;
+        }
+        var formats = Formats.All.Where(f => _formats[f.Key].IsChecked == true).Select(f => f.Key).ToList();
+        if (formats.Count == 0)
+        {
+            Warn("Choose at least one file type.");
+            return null;
+        }
+        return (collections, formats);
+    }
+
+    /// <summary>
+    /// The finished run in this folder, read again from the sitemap and index with the window's choices: only new
+    /// publications' pages are read, and only new or replaced files downloaded.
+    /// </summary>
+    private void CheckForNew()
+    {
+        if (_finished is not { } state || ChosenOptions() is not { } choices) return;
+        (state.Collections, state.Formats) = choices;
+        state.Listed = false;
+        state.Phase = RunPhase.Catalog;
+        SaveSettings();
+        _finished = null;
+        Run(state, update: true);
     }
 
     private RunState? Warn(string message)
@@ -231,10 +298,11 @@ public partial class MainWindow : Window
         return null;
     }
 
-    private async void Run(RunState state)
+    private async void Run(RunState state, bool update = false)
     {
         _state = state;
         _unfinished = null;
+        _finished = null;
         Banner.Visibility = Visibility.Collapsed;
         SetRunning(true);
         _cts = new CancellationTokenSource();
@@ -251,7 +319,11 @@ public partial class MainWindow : Window
             CurrentText.Text = $"Files in {state.Root}";
             TimeText.Text = "—";
             Footer.Text = "Finished";
-            MessageBox.Show(this, "Finished. The files are in:\n" + state.Root, Title, MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(this, update
+                    ? $"Checked: {runner.FilesDownloaded:N0} new or replaced files downloaded. The files are in:\n{state.Root}"
+                    : "Finished. The files are in:\n" + state.Root,
+                Title, MessageBoxButton.OK, MessageBoxImage.Information);
+            CheckUnfinished();   // Start now checks this folder for new publications
         }
         catch (OperationCanceledException) when (_stopReason == StopReason.Paused) { Stopped("Paused · Resume continues where it stopped; it's safe to close"); }
         catch (OperationCanceledException) { Cancelled(); }

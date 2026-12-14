@@ -105,8 +105,11 @@ public sealed class InfoWindow : Window
                                             + "It's safe to close the program: the next time, choose the same folder and click \"Resume it\".");
         w.Step(6, "Browser check.", "The site currently asks for one at the start of every run. Click \"Open the site to verify\", "
                                     + "complete the check in the window that opens, and the run continues by itself.");
-        w.Paragraph("Don't delete vault-download.json or the .part files in the destination folder while a run is unfinished: they "
-                    + "are how it resumes.", muted: true);
+        w.Step(7, "New publications.", "The Vault grows every month. Choose a folder with a finished download and click \"Check for new "
+                                       + "publications\" (or Start): only the new publications are read, and only new files or files the site "
+                                       + "has replaced are downloaded. Tick another collection or EPUB first to add them to the folder.");
+        w.Paragraph("Every file is checked against the checksum in the Vault's index. Don't delete vault-download.json or the .part "
+                    + "files in the destination folder: they are how a run resumes and how a folder is brought up to date.", muted: true);
         w.ShowDialog();
     }
 }

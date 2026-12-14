@@ -13,9 +13,10 @@ public sealed record RunStatus(
 public enum StopReason { Paused, Cancelled }
 
 /// <summary>
-/// One run: catalog (listing pages, then each publication's page) → download (the chosen file types of each). Every
-/// step can be stopped at any point and picks up where it left off: the catalog is saved as it grows, and downloads go
-/// to .part files that continue with an HTTP range request.
+/// One run: catalog (the sitemap and index, then each publication's page) → download (the chosen file types of each).
+/// Every step can be stopped at any point and picks up where it left off: the catalog is saved as it grows, and
+/// downloads go to .part files that continue with an HTTP range request. Each file is checked against the SHA-256 the
+/// Vault's index gives. Run again on a finished folder, it reads and downloads only what's new or changed.
 /// </summary>
 public sealed class VaultRunner
 {
@@ -32,6 +33,10 @@ public sealed class VaultRunner
     private long _bytesDone;
     private long _bytesThisSession;
     private int _savedAfter;
+    private VaultIndex? _index;
+
+    /// <summary>Files downloaded by this run (new, continued or replaced).</summary>
+    public int FilesDownloaded => _savedAfter;
 
     public VaultRunner(RunState state, IProgress<RunStatus> status, Action<string> log, VaultSite? site = null)
     {
@@ -91,6 +96,7 @@ public sealed class VaultRunner
             {
                 await _site.ReadManualAsync(m, ct);
                 Unique(m);
+                ApplyIndex(m, collection: false);   // the page tells the collection; the index, the checksums
             }
             catch (NotAPublicationException)
             {
@@ -112,34 +118,92 @@ public sealed class VaultRunner
 
     /// <summary>
     /// Every publication of the Vault from its sitemap, with its collection from the index where the index tells it.
-    /// Publications already known (a run from an earlier version, which listed by collection) are kept as they are.
+    /// Publications already known (read by an earlier run, or listed by collection by version 1.1) are kept; on a
+    /// finished folder this is the check for new publications, which also takes their current collection and checksums
+    /// from the index and marks the files the site has replaced since.
     /// </summary>
     private async Task ListAsync(CancellationToken ct)
     {
+        var update = _state.Manuals.Any(m => m.Detailed);
         Report("1. Catalog · the list of publications", 0, "Reading the Vault's sitemap", 0);
         var slugs = await _site.SitemapAsync(ct);
         Report("1. Catalog · the list of publications", 0, "Reading the Vault's index", 0);
-        VaultIndex? index = null;
-        try { index = await _site.IndexAsync(slugs, ct); }
+        try { _index = await _site.IndexAsync(slugs, ct); }
         catch (Exception e) when (!ct.IsCancellationRequested
                                   && e is HttpRequestException or TaskCanceledException or FormatException or VaultBlockedException or IOException)
         {
-            _log($"Couldn't read the Vault's index ({e.Message}): each publication's page tells its collection");
+            _log($"Couldn't read the Vault's index ({e.Message}): each publication's page tells its collection, and files aren't checked");
         }
 
         var known = _state.Manuals.Select(m => m.Slug).ToHashSet();
-        _state.Manuals.AddRange(slugs.Where(known.Add).Select(s => new VaultManual { Slug = s }));
+        var added = slugs.Where(known.Add).Select(s => new VaultManual { Slug = s }).ToList();
+        _state.Manuals.AddRange(added);
         foreach (var m in _state.Manuals.Where(m => !m.Detailed && m.Collection.Length == 0))
-            m.Collection = index?.CollectionBySlug.GetValueOrDefault(m.Slug) ?? "";
+            m.Collection = _index?.CollectionBySlug.GetValueOrDefault(m.Slug) ?? "";
+        foreach (var m in _state.Manuals.Where(m => m.Detailed)) ApplyIndex(m, collection: true);
         _state.Listed = true;
-        _state.IndexRelease = index?.Release;
+        _state.ListedAt = DateTime.Now;
+        _state.IndexRelease = _index?.Release;
+        _state.IndexUrl = _index?.Url;
         _state.Version = 2;
         _state.Save();
 
-        var unknown = _state.Manuals.Count(m => !m.Detailed && m.Collection.Length == 0);
+        var unknown = _state.Manuals.Count(m => !m.Detailed && !m.NotPublication && m.Collection.Length == 0);
         _log($"{slugs.Count:N0} publications in the Vault"
-             + (index != null ? $" · index {index.Release}" : "")
+             + (_index != null ? $" · index {_index.Release}" : "")
              + (unknown > 0 ? $" · {unknown:N0} {(unknown == 1 ? "page is read to learn its" : "pages are read to learn their")} collection" : ""));
+        if (update)
+        {
+            var outdated = _state.ChosenFiles.Count(f => f.Outdated);
+            _log($"Since the last check: {Count(added.Count, "new publication")}"
+                 + (outdated > 0 ? $" · {Count(outdated, "file")} replaced on the site, downloaded again" : ""));
+        }
+    }
+
+    /// <summary>
+    /// What the index says about a publication it lists (by the id its page gave): optionally its collection, and the
+    /// checksum of each file. A file already on disk whose checksum the index now gives differently was replaced on the
+    /// site: it's marked to be downloaded again.
+    /// </summary>
+    private void ApplyIndex(VaultManual m, bool collection)
+    {
+        if (_index == null || !_index.ById.TryGetValue(m.Id, out var entry)) return;
+        if (collection && entry.Collection.Length > 0) m.Collection = entry.Collection;
+        foreach (var f in m.Files)
+        {
+            if (!entry.Sha256.TryGetValue(f.Format, out var sha)) continue;
+            if (f.Sha256 != null && f.Sha256 != sha && IsDone(f)) f.Outdated = true;
+            f.Sha256 = sha;
+        }
+    }
+
+    /// <summary>
+    /// A paused run resumes without reading the catalog again: it gets the index from the file server (no check there)
+    /// for the checksums of the files that don't have one yet.
+    /// </summary>
+    private async Task EnsureIndexAsync(CancellationToken ct)
+    {
+        if (_index != null || _state.IndexUrl == null || !_state.ChosenFiles.Any(f => f.Sha256 == null)) return;
+        Report("2. Download · reading the Vault's index", 0, "For the files' checksums", 0);
+        try
+        {
+            _index = await _site.LoadIndexAsync(_state.IndexUrl, Array.Empty<string>(), ct);
+            foreach (var m in _state.Chosen) ApplyIndex(m, collection: false);
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested
+                                  && e is HttpRequestException or TaskCanceledException or FormatException or VaultBlockedException or IOException)
+        {
+            _log($"Couldn't read the Vault's index again ({e.Message}): files without a checksum aren't checked");
+        }
+    }
+
+    /// <summary>The finished .part has the SHA-256 the index gives (or the index gives none).</summary>
+    private static async Task<bool> ChecksumOkAsync(VaultFile f, string part, CancellationToken ct)
+    {
+        if (f.Sha256 == null) return true;
+        await using var stream = new FileStream(part, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, useAsync: true);
+        var hash = Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(stream, ct));
+        return hash.Equals(f.Sha256, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>Two publications whose files would get the same name: the later one gets its Vault id added.</summary>
@@ -164,6 +228,7 @@ public sealed class VaultRunner
 
     private async Task DownloadAsync(CancellationToken ct)
     {
+        await EnsureIndexAsync(ct);
         var manuals = _state.Chosen.ToList();
         var files = _state.ChosenFiles.ToList();
         foreach (var f in files) f.Missing = false;   // a file the site lacked last time is tried again
@@ -178,10 +243,11 @@ public sealed class VaultRunner
 
         foreach (var m in manuals)
         {
-            foreach (var f in _state.FilesOf(m).Where(f => !f.Missing && !IsDone(f)))
+            foreach (var f in _state.FilesOf(m).Where(f => !f.Missing && (f.Outdated || !IsDone(f))))
             {
                 _folder = Path.GetDirectoryName(f.RelativePath)!.Replace(Path.DirectorySeparatorChar.ToString(), " › ");
                 ct.ThrowIfCancellationRequested();
+                if (f.Outdated && IsDone(f)) _bytesDone -= new FileInfo(FullPath(f)).Length;   // counted as done; downloaded again
                 await DownloadFileAsync(f, ct);
                 await Task.Delay(TimeSpan.FromMilliseconds(_site.Slow ? 2000 : 300), ct);
             }
@@ -196,6 +262,25 @@ public sealed class VaultRunner
         var part = path + ".part";
         var name = Path.GetFileName(path);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var mismatches = 0;
+
+        // A file whose checksum differs from the index is downloaded once more; if it differs again it's kept (the
+        // site may have replaced the file after its index was made) and the log says so.
+        async Task<bool> VerifiedAsync()
+        {
+            if (await ChecksumOkAsync(f, part, ct)) return true;
+            var length = new FileInfo(part).Length;
+            if (++mismatches < 2)
+            {
+                _log($"Checksum doesn't match the Vault's index, downloading again: {name}");
+                File.Delete(part);
+                _bytesDone -= length;
+                return false;
+            }
+            _log($"Kept, but its checksum still differs from the Vault's index (the site's file may be newer than its index): {name}");
+            return true;
+        }
+
         for (var attempt = 1; ; attempt++)
         {
             try
@@ -204,6 +289,7 @@ public sealed class VaultRunner
                 if (_site.FilesThroughBrowser && _site.Browser != null)
                 {
                     if (!await BrowserDownloadAsync(f, part, name, ct)) return;
+                    if (!await VerifiedAsync()) continue;
                     File.Move(part, path, overwrite: true);
                     Downloaded(f, new FileInfo(path).Length, name);
                     return;
@@ -252,6 +338,7 @@ public sealed class VaultRunner
                 }
                 var length = new FileInfo(part).Length;
                 if (total > 0 && length != total) throw new IOException($"Incomplete: {length:N0} of {total:N0} bytes");
+                if (!await VerifiedAsync()) continue;
                 File.Move(part, path, overwrite: true);
                 Downloaded(f, length, name);
                 return;
@@ -273,6 +360,7 @@ public sealed class VaultRunner
     {
         _counted = DateTime.MinValue;
         f.Size = length;   // the real size, for the totals (the site's figure can be off or missing)
+        f.Outdated = false;
         if (++_savedAfter % SaveEvery == 0) TrySave();
         _log($"✓ {name}");
     }
@@ -366,6 +454,9 @@ public sealed class VaultRunner
         _status.Report(new RunStatus(stage, overall, current, currentPercent, manualsDone, ManualsTotal(),
             filesDone, files.Count, _bytesDone, files.Sum(f => f.Size), null));
     }
+
+    /// <summary>"1 file", "2 files".</summary>
+    private static string Count(int n, string noun) => $"{n:N0} {noun}{(n == 1 ? "" : "s")}";
 
     public static string Size(long bytes) => bytes switch
     {
