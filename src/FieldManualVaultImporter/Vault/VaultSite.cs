@@ -20,10 +20,21 @@ public sealed class VaultBlockedException : Exception
     public bool IsFile => !new Uri(Url).Host.Equals(new Uri(VaultSite.Base).Host, StringComparison.OrdinalIgnoreCase);
 }
 
+/// <summary>A page the sitemap lists that carries no publication (a Vault page such as the FAQ).</summary>
+public sealed class NotAPublicationException : Exception
+{
+    public NotAPublicationException() : base("Not a publication page.") { }
+}
+
+/// <summary>The Vault's index: its release (2026-11), how many publications it lists, and the collection of each page it matched.</summary>
+public sealed record VaultIndex(string Release, int Rows, Dictionary<string, string> CollectionBySlug);
+
 /// <summary>
 /// Reads the T.REX ARMS Field Manual Vault the way a visitor does: the collection listings (?coll=…&amp;page=N) and each
 /// publication's page, whose HTML carries its details for hydration. robots.txt allows these pages and disallows the
 /// site's data endpoints (/api, __data.json), which aren't used. One page request at a time, at least a second apart.
+/// The publications come from the Vault's sitemap, and their collections from the index.csv the Download All page
+/// links to: robots.txt disallows the searches and filters (/field-manual-vault?…), which aren't used either.
 /// </summary>
 public sealed partial class VaultSite : IDisposable
 {
@@ -40,7 +51,8 @@ public sealed partial class VaultSite : IDisposable
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
             ConnectTimeout = TimeSpan.FromSeconds(30),
         }) { Timeout = Timeout.InfiniteTimeSpan };
-        _http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("FieldManualVaultImporter", "1.0"));
+        var version = typeof(VaultSite).Assembly.GetName().Version is { } v ? $"{v.Major}.{v.Minor}.{v.Build}" : "1";
+        _http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("FieldManualVaultImporter", version));
         _http.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("(personal library import; one request at a time)"));
     }
 
@@ -113,39 +125,125 @@ public sealed partial class VaultSite : IDisposable
     public static bool IsChallengePage(string html) =>
         html.Length < 60_000 && (html.Contains("<title>Just a moment", StringComparison.OrdinalIgnoreCase) || html.Contains("cf-chl-", StringComparison.Ordinal));
 
-    /// <summary>The manual counts the Vault shows next to each collection, or null if they can't be read.</summary>
+    /// <summary>
+    /// The number of publications in each collection, from the statistics the Vault's page carries
+    /// (stats:{total:…,by_collection:{current:…}}), or null if they can't be read.
+    /// </summary>
     public async Task<Dictionary<string, int>?> CountsAsync(CancellationToken ct)
     {
         var html = await PageAsync("/field-manual-vault", ct);
-        var counts = new Dictionary<string, int>();
-        foreach (var (key, label, _) in Collections.All)
-        {
-            var name = key == "historic" ? "Historic" : label;
-            var m = Regex.Match(html, Regex.Escape(name) + @"\s*(?:<[^>]*>\s*)*([\d,]+)\s*<");
-            if (m.Success && int.TryParse(m.Groups[1].Value.Replace(",", ""), out var n)) counts[key] = n;
-        }
+        var at = html.IndexOf("by_collection:{", StringComparison.Ordinal);
+        if (at < 0 || JsLiteral.Parse(html, at + "by_collection:".Length) is not Dictionary<string, object?> stats) return null;
+        var counts = Collections.All.Where(c => stats.GetValueOrDefault(c.Key) is long).ToDictionary(c => c.Key, c => (int)(long)stats[c.Key]!);
         return counts.Count == Collections.All.Length ? counts : null;
     }
 
-    /// <summary>The publications on one listing page and the highest page number its pager links to.</summary>
-    public async Task<(List<string> Slugs, int LastPage)> ListAsync(string collection, int page, CancellationToken ct)
+    /// <summary>Pages of the Vault that aren't publications.</summary>
+    private static readonly HashSet<string> VaultPages = new(StringComparer.OrdinalIgnoreCase) { "all", "faq", "download", "ai", "citations" };
+
+    /// <summary>The slug of every publication page the Vault's sitemap lists, in its order.</summary>
+    public async Task<List<string>> SitemapAsync(CancellationToken ct)
     {
-        var html = await PageAsync($"/field-manual-vault?coll={collection}" + (page > 1 ? $"&page={page}" : ""), ct);
-        var slugs = SlugLink().Matches(html).Select(m => m.Groups[1].Value)
-            .Where(s => s.Any(char.IsDigit)).Distinct().ToList();   // publication slugs carry a number; faq, citations… don't
-        var last = PageLink().Matches(html).Select(m => int.Parse(m.Groups[1].Value)).DefaultIfEmpty(page).Max();
-        return (slugs, last);
+        var xml = await PageAsync("/sitemap-vault.xml", ct);
+        var slugs = SitemapLoc().Matches(xml).Select(m => m.Groups[1].Value).Where(s => !VaultPages.Contains(s)).Distinct().ToList();
+        if (slugs.Count == 0) throw new FormatException("The Vault's sitemap lists no publications.");
+        return slugs;
+    }
+
+    /// <summary>
+    /// The collection of each publication, from the index.csv the Download All page links to (one row per publication),
+    /// or null when that page links to none. The index has no page slugs: a row belongs to the page whose slug is its
+    /// designation and edition month ("TC 3-21.76", 2025-09 → tc-3-21-76-2025-09). Only one-to-one matches are kept;
+    /// the other publications' pages are read to learn their collection.
+    /// </summary>
+    public async Task<VaultIndex?> IndexAsync(IReadOnlyCollection<string> slugs, CancellationToken ct)
+    {
+        var page = await PageAsync("/field-manual-vault/download", ct);
+        if (IndexLink().Match(page) is not { Success: true } link) return null;
+        var url = WebUtility.HtmlDecode(link.Groups[1].Value);
+        var rows = Csv(await FileTextAsync(url, ct));
+        if (rows.Count < 2) throw new FormatException("The index is empty.");
+        var header = rows[0].Select((name, i) => (name, i)).ToDictionary(c => c.name.Trim(), c => c.i, StringComparer.OrdinalIgnoreCase);
+        if (!header.TryGetValue("designation", out var designation) || !header.TryGetValue("edition_date", out var date)
+            || !header.TryGetValue("collection", out var collection)) throw new FormatException("The index has unexpected columns.");
+
+        var byKey = new Dictionary<string, List<string>>();
+        foreach (var row in rows.Skip(1).Where(r => r.Length == rows[0].Length))
+        {
+            var d = row[date];
+            var key = SlugKey(WebUtility.HtmlDecode(row[designation]) + " " + d[..Math.Min(7, d.Length)]);
+            if (!byKey.TryGetValue(key, out var list)) byKey[key] = list = new();
+            list.Add(row[collection].Trim());
+        }
+        var bySlug = slugs.Where(s => byKey.TryGetValue(s, out var c) && c.Count == 1).ToDictionary(s => s, s => byKey[s][0]);
+        var release = new Uri(url).Segments is { Length: >= 2 } seg ? seg[^2].TrimEnd('/') : "";
+        return new VaultIndex(release, rows.Count - 1, bySlug);
+    }
+
+    /// <summary>Lower case, every run of other characters as one hyphen: how the Vault turns names into slugs.</summary>
+    public static string SlugKey(string s) => NotSlug().Replace(s.ToLowerInvariant(), "-").Trim('-');
+
+    /// <summary>A text file from the file server: through the built-in browser once that host has challenged.</summary>
+    private async Task<string> FileTextAsync(string url, CancellationToken ct)
+    {
+        if (FilesThroughBrowser && Browser != null)
+        {
+            var r = await Browser.GetAsync(url, null, null, binary: false, ct);
+            if (r.Mitigated || IsChallengePage(r.Text ?? "")) throw new VaultBlockedException(url);
+            if (r.Status is < 200 or >= 300) throw new HttpRequestException($"Response status code does not indicate success: {r.Status}.", null, (HttpStatusCode)r.Status);
+            return r.Text ?? "";
+        }
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromMinutes(3));
+        using var response = await _http.GetAsync(url, timeout.Token);
+        ThrowIfChallenge(response, url);
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadAsStringAsync(timeout.Token);
+    }
+
+    /// <summary>RFC 4180 CSV: quoted fields may hold commas, doubled quotes and line breaks.</summary>
+    public static List<string[]> Csv(string text)
+    {
+        var rows = new List<string[]>();
+        var row = new List<string>();
+        var field = new System.Text.StringBuilder();
+        var quoted = false;
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (quoted)
+            {
+                if (c != '"') field.Append(c);
+                else if (i + 1 < text.Length && text[i + 1] == '"') { field.Append('"'); i++; }
+                else quoted = false;
+            }
+            else if (c == '"') quoted = true;
+            else if (c == ',') { row.Add(field.ToString()); field.Clear(); }
+            else if (c is '\r' or '\n')
+            {
+                if (c == '\r' && i + 1 < text.Length && text[i + 1] == '\n') i++;
+                row.Add(field.ToString());
+                field.Clear();
+                rows.Add(row.ToArray());
+                row.Clear();
+            }
+            else field.Append(c);
+        }
+        if (field.Length > 0 || row.Count > 0) { row.Add(field.ToString()); rows.Add(row.ToArray()); }
+        return rows;
     }
 
     /// <summary>Reads a publication's page into <paramref name="m"/>.</summary>
+    /// <exception cref="NotAPublicationException">The sitemap lists a Vault page that isn't a publication.</exception>
     public async Task ReadManualAsync(VaultManual m, CancellationToken ct)
     {
         var html = await PageAsync("/field-manual-vault/" + m.Slug, ct);
         var at = html.IndexOf("data:{pub:{", StringComparison.Ordinal);
-        if (at < 0) throw new FormatException("The page has no publication data.");
+        if (at < 0) throw new NotAPublicationException();
         if (JsLiteral.Parse(html, at + "data:{pub:".Length) is not Dictionary<string, object?> pub) throw new FormatException("Unreadable publication data.");
 
         m.Id = Str(pub, "id") ?? m.Slug;
+        if (Str(pub, "collection") is { } collection) m.Collection = collection;
         m.Designation = Str(pub, "designation") ?? "";
         m.PubType = Str(pub, "pub_type") ?? "";
         m.Branch = Str(pub, "branch") ?? "";
@@ -229,11 +327,14 @@ public sealed partial class VaultSite : IDisposable
         return s.Length > 0 ? s : "_";
     }
 
-    [GeneratedRegex("href=\"/field-manual-vault/([a-z0-9-]+)\"")]
-    private static partial Regex SlugLink();
+    [GeneratedRegex("<loc>\\s*https://www\\.trex-arms\\.com/field-manual-vault/([^<\"/?#\\s]+)\\s*</loc>")]
+    private static partial Regex SitemapLoc();
 
-    [GeneratedRegex("href=\"/field-manual-vault\\?[^\"]*?page=(\\d+)\"")]
-    private static partial Regex PageLink();
+    [GeneratedRegex("href=\"(https://files\\.trex-arms\\.com/[^\"]*/index\\.csv)\"")]
+    private static partial Regex IndexLink();
+
+    [GeneratedRegex("[^a-z0-9]+")]
+    private static partial Regex NotSlug();
 
     [GeneratedRegex("<a class=\"download[^\"]*\" href=\"([^\"]+)\"[^>]*?download=\"([^\"]*)\"")]
     private static partial Regex DownloadLink();

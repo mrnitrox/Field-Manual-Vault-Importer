@@ -78,38 +78,24 @@ public sealed class VaultRunner
 
     private async Task CatalogAsync(CancellationToken ct)
     {
-        foreach (var coll in _state.Collections.Where(c => !_state.ListedCollections.Contains(c)))
-        {
-            var label = Collections.Label(coll);
-            var page = _state.PagesRead.GetValueOrDefault(coll) + 1;
-            var last = page;
-            while (true)
-            {
-                Report($"1. Catalog · {label} · page {page} of {Math.Max(last, page)}", CatalogFraction(), "Reading the list of publications", 0);
-                var (slugs, lastPage) = await _site.ListAsync(coll, page, ct);
-                last = Math.Max(last, lastPage);
-                var known = _state.Manuals.Select(m => m.Slug).ToHashSet();
-                var added = slugs.Where(known.Add).Select(s => new VaultManual { Slug = s, Collection = coll }).ToList();
-                _state.Manuals.AddRange(added);
-                _state.PagesRead[coll] = page;
-                _state.Save();
-                if (slugs.Count == 0 || page >= last) break;
-                page++;
-            }
-            _state.ListedCollections.Add(coll);
-            _state.Save();
-            _log($"{label}: {_state.Manuals.Count(m => m.Collection == coll):N0} publications listed");
-        }
+        if (!_state.Listed) await ListAsync(ct);
 
-        var pending = _state.Manuals.Where(m => !m.Detailed && _state.Collections.Contains(m.Collection)).ToList();
+        // The chosen collections' publications, and those whose collection only their page tells.
+        var pending = _state.Manuals.Where(m => !m.Detailed && !m.NotPublication
+                                                && (m.Collection.Length == 0 || _state.Collections.Contains(m.Collection))).ToList();
         var done = 0;
         foreach (var m in pending)
         {
-            Report($"1. Catalog · publication {done + 1:N0} of {pending.Count:N0}", CatalogFraction(), m.Slug, 0);
+            Report($"1. Catalog · publication {done + 1:N0} of {pending.Count:N0}", (double)done / pending.Count, m.Slug, 0);
             try
             {
                 await _site.ReadManualAsync(m, ct);
                 Unique(m);
+            }
+            catch (NotAPublicationException)
+            {
+                m.NotPublication = true;
+                m.Error = null;
             }
             catch (Exception e) when (e is HttpRequestException or FormatException or InvalidCastException or KeyNotFoundException or IndexOutOfRangeException)
             {
@@ -119,18 +105,41 @@ public sealed class VaultRunner
             if (++done % SaveEvery == 0) _state.Save();
         }
         _state.Save();
-        var failed = _state.Manuals.Count(m => !m.Detailed);
+        var failed = _state.Manuals.Count(m => m.Error != null && !m.Detailed);
         _log($"Catalog: {_state.Chosen.Count():N0} publications, {_state.ChosenFiles.Count():N0} files, {Size(_state.ChosenFiles.Sum(f => f.Size))}"
              + (failed > 0 ? $" · {failed} couldn't be read (retried on the next resume)" : ""));
     }
 
-    private double CatalogFraction()
+    /// <summary>
+    /// Every publication of the Vault from its sitemap, with its collection from the index where the index tells it.
+    /// Publications already known (a run from an earlier version, which listed by collection) are kept as they are.
+    /// </summary>
+    private async Task ListAsync(CancellationToken ct)
     {
-        var pages = _state.Collections.Sum(c => Math.Max(1, (Collections.All.FirstOrDefault(x => x.Key == c).Count + 29) / 30));
-        var read = _state.Collections.Sum(c => _state.PagesRead.GetValueOrDefault(c));
-        var details = _state.Manuals.Count(m => m.Detailed);
-        var total = pages + Math.Max(_state.Manuals.Count, 1);
-        return Math.Clamp((double)(read + details) / total, 0, 1);
+        Report("1. Catalog · the list of publications", 0, "Reading the Vault's sitemap", 0);
+        var slugs = await _site.SitemapAsync(ct);
+        Report("1. Catalog · the list of publications", 0, "Reading the Vault's index", 0);
+        VaultIndex? index = null;
+        try { index = await _site.IndexAsync(slugs, ct); }
+        catch (Exception e) when (!ct.IsCancellationRequested
+                                  && e is HttpRequestException or TaskCanceledException or FormatException or VaultBlockedException or IOException)
+        {
+            _log($"Couldn't read the Vault's index ({e.Message}): each publication's page tells its collection");
+        }
+
+        var known = _state.Manuals.Select(m => m.Slug).ToHashSet();
+        _state.Manuals.AddRange(slugs.Where(known.Add).Select(s => new VaultManual { Slug = s }));
+        foreach (var m in _state.Manuals.Where(m => !m.Detailed && m.Collection.Length == 0))
+            m.Collection = index?.CollectionBySlug.GetValueOrDefault(m.Slug) ?? "";
+        _state.Listed = true;
+        _state.IndexRelease = index?.Release;
+        _state.Version = 2;
+        _state.Save();
+
+        var unknown = _state.Manuals.Count(m => !m.Detailed && m.Collection.Length == 0);
+        _log($"{slugs.Count:N0} publications in the Vault"
+             + (index != null ? $" · index {index.Release}" : "")
+             + (unknown > 0 ? $" · {unknown:N0} {(unknown == 1 ? "page is read to learn its" : "pages are read to learn their")} collection" : ""));
     }
 
     /// <summary>Two publications whose files would get the same name: the later one gets its Vault id added.</summary>

@@ -2,15 +2,18 @@ using System.Text.Json;
 
 namespace FieldManualVaultImporter.Vault;
 
-/// <summary>The four collections of the Vault, by the key its links use (?coll=current).</summary>
+/// <summary>
+/// The four collections of the Vault, by the key its data uses (collection:"current"). The counts are those of
+/// December 2026, shown until the site's own are read.
+/// </summary>
 public static class Collections
 {
     public static readonly (string Key, string Label, int Count)[] All =
     {
-        ("current", "Current Doctrine", 726),
-        ("recent-archive", "Recent Archive", 1787),
+        ("current", "Current Doctrine", 1286),
+        ("recent-archive", "Recent Archive", 2694),
         ("lessons-learned", "Lessons Learned", 71),
-        ("historic", "Historic (before 1980)", 1631),
+        ("historic", "Historic (before 1980)", 2421),
     };
 
     public static string Label(string key) => All.FirstOrDefault(c => c.Key == key).Label ?? key;
@@ -41,16 +44,18 @@ public sealed class RunState
 {
     public const string FileName = "vault-download.json";
 
-    public int Version { get; set; } = 1;
+    /// <summary>2 since 1.2.0 (the catalog comes from the sitemap). A version 1 run resumes: its catalog is kept and completed.</summary>
+    public int Version { get; set; } = 2;
     /// <summary>The destination folder; files go to &lt;Root&gt;\&lt;Branch&gt;\&lt;Type&gt;\.</summary>
     public string Root { get; set; } = "";
     public List<string> Collections { get; set; } = new();
     /// <summary>The file types to download: PDF, EPUB or both.</summary>
     public List<string> Formats { get; set; } = new();
     public RunPhase Phase { get; set; } = RunPhase.Catalog;
-    /// <summary>Listing pages read per collection; a collection in <see cref="ListedCollections"/> is complete.</summary>
-    public Dictionary<string, int> PagesRead { get; set; } = new();
-    public List<string> ListedCollections { get; set; } = new();
+    /// <summary>The sitemap was read: <see cref="Manuals"/> holds every publication of the Vault.</summary>
+    public bool Listed { get; set; }
+    /// <summary>The release of the index the collections came from (2026-11), or null when there was none.</summary>
+    public string? IndexRelease { get; set; }
     public List<VaultManual> Manuals { get; set; } = new();
     public DateTime Started { get; set; } = DateTime.Now;
     public DateTime Saved { get; set; }
@@ -94,9 +99,12 @@ public sealed class RunState
 public sealed class VaultManual
 {
     public string Slug { get; set; } = "";
+    /// <summary>Its collection key; empty until its page is read when the index didn't tell.</summary>
     public string Collection { get; set; } = "";
     /// <summary>Its details page was read (the fields below are filled).</summary>
     public bool Detailed { get; set; }
+    /// <summary>The sitemap lists it, but its page carries no publication: never read again.</summary>
+    public bool NotPublication { get; set; }
     public string? Error { get; set; }
 
     public string Id { get; set; } = "";

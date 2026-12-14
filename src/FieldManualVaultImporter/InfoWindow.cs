@@ -98,12 +98,13 @@ public sealed class InfoWindow : Window
         w.Step(1, "Destination.", "Browse… to a folder with enough free space. The files go to <folder>\\<Branch>\\<Type>\\.");
         w.Step(2, "Collections.", "Open the list and tick the collections you want: Current Doctrine, Recent Archive, Lessons Learned, Historic.");
         w.Step(3, "File types.", "Tick PDF (the original document), EPUB (reflowing text for phones and e-readers) or both.");
-        w.Step(4, "Start.", "First the catalog is read, about one page a second (roughly 45 minutes for 2,600 publications); the total size "
-                            + "then appears. After that the files download one at a time.");
+        w.Step(4, "Start.", "First the catalog is read: the Vault's list of publications, then the page of each one you chose, about one "
+                            + "every two seconds (roughly an hour for Current Doctrine, three and a half hours for all 6,500); the total "
+                            + "size then appears. After that the files download one at a time.");
         w.Step(5, "Pause, Resume, Cancel.", "Pause stops at once and Resume carries on from there. Cancel keeps everything downloaded so far. "
                                             + "It's safe to close the program: the next time, choose the same folder and click \"Resume it\".");
-        w.Step(6, "Browser check.", "If the site asks for one, click \"Open the site to verify\", complete the check in the window that "
-                                    + "opens, and the download continues by itself.");
+        w.Step(6, "Browser check.", "The site currently asks for one at the start of every run. Click \"Open the site to verify\", "
+                                    + "complete the check in the window that opens, and the run continues by itself.");
         w.Paragraph("Don't delete vault-download.json or the .part files in the destination folder while a run is unfinished: they "
                     + "are how it resumes.", muted: true);
         w.ShowDialog();

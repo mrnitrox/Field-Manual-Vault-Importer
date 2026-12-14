@@ -11,7 +11,8 @@ A one-window Windows program that downloads the public-domain military publicati
 
 1. Choose the destination folder, the collections (Current Doctrine, Recent Archive, Lessons Learned, Historic)
    and the file types (PDF, EPUB or both).
-2. Start. The program first reads the catalog (one page a second), then downloads the files one at a time.
+2. Start. The program first reads the catalog (one page every two seconds: about an hour for Current Doctrine,
+   three and a half hours for all four collections), then downloads the files one at a time.
 3. Pause / Resume and Cancel at any time. After a crash or a power cut, choosing the same folder offers to resume:
    finished files are kept, a partial file continues from where it stopped.
 
@@ -24,6 +25,9 @@ the built-in browser (Microsoft Edge WebView2, part of Windows 10/11); the run t
 more slowly. The program never answers a check itself. Three checks within an hour mean the site wants less traffic:
 continue later.
 
+Since December 2026 the site asks for this check at the start of every run, before it shows the program any Vault
+page. The file server doesn't, so downloads still go directly.
+
 ## Building
 
 .NET 8 SDK, Windows:
@@ -34,8 +38,13 @@ dotnet publish src/FieldManualVaultImporter -c Release -o publish
 
 gives `publish\FieldManualVaultImporter.exe`, a single self-contained file (no .NET needed where it runs).
 
-The site's pages are read as a visitor reads them: robots.txt allows them and disallows the data endpoints
-(`/api/`, `__data.json`), which aren't used.
+The site is read as a visitor or a search engine reads it, using only what robots.txt allows: the Vault's sitemap
+(`/sitemap-vault.xml`) for the list of publications, the `index.csv` linked from the Download All page for their
+collections, and each chosen publication's page for its details and files. The Vault's searches and filters
+(`/field-manual-vault?…`) and the data endpoints (`/api/`, `__data.json`) are disallowed and aren't used.
+
+To download the whole Vault at once, the site also offers it as a torrent on its
+[Download All](https://www.trex-arms.com/field-manual-vault/download) page.
 
 ## License
 
